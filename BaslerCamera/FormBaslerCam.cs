@@ -93,6 +93,7 @@ namespace BaslerCamera
         {
             cam.SetLine2Inverter(false);
             cam.SetLine1Inverter(false);
+            Thread.Sleep(100);
 
             if (cam.SetExposure((float)numericUpDown_time.Value))
             {
@@ -100,6 +101,7 @@ namespace BaslerCamera
                 if (cam.OneShot(out HImage ho_Image))
                 {
                     cam.SetLine2Inverter(false);
+                    Thread.Sleep(100);
 
                     if (cam.SetExposure((float)numericUpDown_lightTime.Value))
                     {
@@ -108,6 +110,7 @@ namespace BaslerCamera
                         if (cam.OneShot(out HImage ho_ImageLight))
                         {
                             cam.SetLine1Inverter(false);
+                            Thread.Sleep(100);
 
                             Image序号++;
 
@@ -819,6 +822,8 @@ namespace BaslerCamera
                         try
                         {
                             HObject hImage = ImagesCalib[item];
+                            HObject hMappedLightImage = null;
+                            HObject hLightImage = ImagesLight[item];
                             hv_CameraParameters_out = hv_CameraParameters;
 
                             if (isMapImage)
@@ -832,14 +837,24 @@ namespace BaslerCamera
 
                                 mapImage.GenRadialDistortionMap(camParIn, camParOut, "bilinear");
 
-                                // 去畸变
+                                // 去畸变标定图，并使用同一映射保持标定图和激光图的区域坐标一致
                                 HOperatorSet.MapImage(hImage, mapImage, out hImage);
+                                HOperatorSet.MapImage(ImagesLight[item], mapImage, out hMappedLightImage);
+                                hLightImage = hMappedLightImage;
 
                             }
                             HOperatorSet.FindCalibObject(hImage, hv_CalibHandle, 0, 0, id, hv_TmpCtrl_FindCalObjParNames, hv_TmpCtrl_FindCalObjParValues);
                             HOperatorSet.GetCalibDataObservPoints(hv_CalibHandle, 0, 0, id, out HTuple hv_TmpCtrl_MarkRows, out HTuple hv_TmpCtrl_MarkColumns, out HTuple hv_TmpCtrl_Ind, out HTuple hv_CalibInCameraPose);
 
-                            compute_3d_coordinates_of_light_line(ImagesLight[item], (int)numericUpDown_提取阈值.Value, hv_CameraParameters_out, hv_CalibInCameraPose, hv_CalibInCameraPose, out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z);
+                            HTuple hv_X, hv_Y, hv_Z;
+                            try
+                            {
+                                compute_3d_coordinates_of_light_line_in_board_region(hLightImage, hImage, hv_TmpCtrl_MarkRows, hv_TmpCtrl_MarkColumns, (int)numericUpDown_提取阈值.Value, hv_CameraParameters_out, hv_CalibInCameraPose, hv_CalibInCameraPose, out hv_X, out hv_Y, out hv_Z);
+                            }
+                            finally
+                            {
+                                hMappedLightImage?.Dispose();
+                            }
                             //转Cam
                             HOperatorSet.PoseToHomMat3d(hv_CalibInCameraPose, out HTuple homMat3D);
                             HOperatorSet.AffineTransPoint3d(homMat3D, hv_X, hv_Y, hv_Z, out HTuple c_X, out HTuple c_Y, out HTuple c_Z);
@@ -985,11 +1000,11 @@ namespace BaslerCamera
                             if (id == 0)
                             {
                                 hv_Calib0InCameraPose = hv_CalibInCameraPose;
-                                compute_3d_coordinates_of_light_line(ImagesLight[item], (int)numericUpDown_提取阈值.Value, hv_CameraParameters, hv_CalibInCameraPose, hv_Calib0InCameraPose, out hv_Xs, out hv_Ys, out hv_Zs);
+                                compute_3d_coordinates_of_light_line_in_board_region(ImagesLight[item], ImagesCalib[item], hv_TmpCtrl_MarkRows, hv_TmpCtrl_MarkColumns, (int)numericUpDown_提取阈值.Value, hv_CameraParameters, hv_CalibInCameraPose, hv_Calib0InCameraPose, out hv_Xs, out hv_Ys, out hv_Zs);
                             }
                             else
                             {
-                                compute_3d_coordinates_of_light_line(ImagesLight[item], (int)numericUpDown_提取阈值.Value, hv_CameraParameters, hv_CalibInCameraPose, hv_Calib0InCameraPose, out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z);
+                                compute_3d_coordinates_of_light_line_in_board_region(ImagesLight[item], ImagesCalib[item], hv_TmpCtrl_MarkRows, hv_TmpCtrl_MarkColumns, (int)numericUpDown_提取阈值.Value, hv_CameraParameters, hv_CalibInCameraPose, hv_Calib0InCameraPose, out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z);
                                 if (hv_X.Length > 0 && hv_Y.Length > 0 && hv_Z.Length > 0)
                                 {
                                     hv_Xs.Append(hv_X);
@@ -1132,6 +1147,115 @@ namespace BaslerCamera
         }
 
         #region halcon
+        private double GetCalibrationBoardRegionMargin(HTuple hv_MarkRows, HTuple hv_MarkColumns)
+        {
+            List<double> nearestNeighborDistances = new List<double>();
+            for (int i = 0; i < hv_MarkRows.Length; i++)
+            {
+                double nearestDistance = double.MaxValue;
+                for (int j = 0; j < hv_MarkRows.Length; j++)
+                {
+                    if (i == j)
+                    {
+                        continue;
+                    }
+
+                    double rowDistance = hv_MarkRows[i].D - hv_MarkRows[j].D;
+                    double columnDistance = hv_MarkColumns[i].D - hv_MarkColumns[j].D;
+                    double distance = Math.Sqrt(rowDistance * rowDistance + columnDistance * columnDistance);
+                    if (distance > 1.0 && distance < nearestDistance)
+                    {
+                        nearestDistance = distance;
+                    }
+                }
+
+                if (nearestDistance < double.MaxValue)
+                {
+                    nearestNeighborDistances.Add(nearestDistance);
+                }
+            }
+
+            if (nearestNeighborDistances.Count == 0)
+            {
+                return 5.5;
+            }
+
+            nearestNeighborDistances.Sort();
+            int percentileIndex = (int)Math.Ceiling(nearestNeighborDistances.Count * 0.9) - 1;
+            return Math.Max(5.5, nearestNeighborDistances[percentileIndex] * 0.75);
+        }
+
+        public void compute_3d_coordinates_of_light_line_in_board_region(HObject ho_ProfileImage, HObject ho_CalibImage,
+            HTuple hv_MarkRows, HTuple hv_MarkColumns, HTuple hv_MinGray,
+            HTuple hv_CameraParameters, HTuple hv_LocalCameraPose, HTuple hv_ReferenceCameraPose,
+            out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z)
+        {
+            hv_X = new HTuple();
+            hv_Y = new HTuple();
+            hv_Z = new HTuple();
+
+            if (hv_MarkRows == null || hv_MarkColumns == null || hv_MarkRows.Length < 3 || hv_MarkRows.Length != hv_MarkColumns.Length)
+            {
+                throw new ArgumentException("未能从标定图像中获取足够的标定板特征点，无法限定激光提取区域。");
+            }
+
+            HOperatorSet.GetImageSize(ho_ProfileImage, out HTuple profileWidth, out HTuple profileHeight);
+            HOperatorSet.GetImageSize(ho_CalibImage, out HTuple calibWidth, out HTuple calibHeight);
+            if (profileWidth.I != calibWidth.I || profileHeight.I != calibHeight.I)
+            {
+                throw new ArgumentException("激光图像与标定图像尺寸不一致，无法使用标定板区域提取激光。");
+            }
+
+            HObject ho_MarkRegion = null;
+            HObject ho_BoardHull = null;
+            HObject ho_BoardRegionDilated = null;
+            HObject ho_CalibDomain = null;
+            HObject ho_BoardRegion = null;
+            HObject ho_ProfileDomain = null;
+            HObject ho_ValidBoardRegion = null;
+            HObject ho_FullProfileImage = null;
+            HObject ho_FullDomain = null;
+            HObject ho_OutsideBoard = null;
+            HObject ho_ProfileImageInBoard = null;
+            try
+            {
+                // 标定特征点来自当前 hImage；凸包覆盖标定板主体，再按点间距扩张到板边。
+                HOperatorSet.GenRegionPoints(out ho_MarkRegion, hv_MarkRows, hv_MarkColumns);
+                HOperatorSet.ShapeTrans(ho_MarkRegion, out ho_BoardHull, "convex");
+                double boardMargin = GetCalibrationBoardRegionMargin(hv_MarkRows, hv_MarkColumns);
+                HOperatorSet.DilationCircle(ho_BoardHull, out ho_BoardRegionDilated, boardMargin);
+                HOperatorSet.GetDomain(ho_CalibImage, out ho_CalibDomain);
+                HOperatorSet.Intersection(ho_BoardRegionDilated, ho_CalibDomain, out ho_BoardRegion);
+
+                // sheet-of-light 测量使用完整 domain，板外像素置零以避免外接矩形内的背景激光被提取。
+                HOperatorSet.GetDomain(ho_ProfileImage, out ho_ProfileDomain);
+                HOperatorSet.Intersection(ho_BoardRegion, ho_ProfileDomain, out ho_ValidBoardRegion);
+                HOperatorSet.FullDomain(ho_ProfileImage, out ho_FullProfileImage);
+                HOperatorSet.GetDomain(ho_FullProfileImage, out ho_FullDomain);
+                HOperatorSet.Difference(ho_FullDomain, ho_ValidBoardRegion, out ho_OutsideBoard);
+                HOperatorSet.PaintRegion(ho_OutsideBoard, ho_FullProfileImage, out ho_ProfileImageInBoard, 0, "fill");
+
+                HOperatorSet.WriteImage(ho_ProfileImageInBoard, "jpg", 0, "ho_ProfileImageInBoard.jpg");
+
+                HTuple hv_EffectiveMinGray = hv_MinGray.I > 0 ? hv_MinGray : new HTuple(1);
+                compute_3d_coordinates_of_light_line(ho_ProfileImageInBoard, hv_EffectiveMinGray, hv_CameraParameters,
+                    hv_LocalCameraPose, hv_ReferenceCameraPose, out hv_X, out hv_Y, out hv_Z);
+            }
+            finally
+            {
+                ho_MarkRegion?.Dispose();
+                ho_BoardHull?.Dispose();
+                ho_BoardRegionDilated?.Dispose();
+                ho_CalibDomain?.Dispose();
+                ho_BoardRegion?.Dispose();
+                ho_ProfileDomain?.Dispose();
+                ho_ValidBoardRegion?.Dispose();
+                ho_FullProfileImage?.Dispose();
+                ho_FullDomain?.Dispose();
+                ho_OutsideBoard?.Dispose();
+                ho_ProfileImageInBoard?.Dispose();
+            }
+        }
         public void compute_3d_coordinates_of_light_line(HObject ho_ProfileImage, HTuple hv_MinGray,
     HTuple hv_CameraParameters, HTuple hv_LocalCameraPose, HTuple hv_ReferenceCameraPose,
     out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z)
