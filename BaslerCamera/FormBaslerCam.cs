@@ -6,6 +6,7 @@ using Basler.Pylon;
 using System.IO;
 using System.Diagnostics;
 using System.Threading;
+using System.Windows.Media.Media3D;
 using HalconDotNet;
 using System.Drawing.Drawing2D;
 using static BaslerCamera.MvCamera;
@@ -792,6 +793,13 @@ namespace BaslerCamera
             textBox图像高.Text = "";
         }
 
+        /// <summary>
+        /// 在主界面线程处理光面标定。逐组提取标定板上的激光点，将点转换到相机坐标系，
+        /// 完成拟合后更新外参和图像上的坐标标记，并弹出光平面三维预览。
+        /// </summary>
+        /// <param name="sender">触发标定的按钮，处理过程无需读取该对象。</param>
+        /// <param name="e">按钮的单击事件数据，处理过程无须读取其内容。</param>
+        /// <remarks>没有标定图像时直接返回。单组图像识别失败或标定过程异常时，在主界面日志中记录错误。</remarks>
         private void button光面标定_Click(object sender, EventArgs e)
         {
             if (ImagesCalib.Count > 0)
@@ -938,6 +946,7 @@ namespace BaslerCamera
                         //显示数据
                         ShowCamPose(hv_LightPlaneInCameraPoseNew);
                         ShowMessage(hv_LightPlaneInCameraPoseNew.ToString());
+                        ShowLightPlanePreview(hv_LightPlaneInCameraPoseNew, hv_Xs, hv_Ys, hv_Zs);
 
                         //显示光平面坐标
                         HOperatorSet.ChangeRadialDistortionCamPar("adaptive", hv_CameraParameters_out, 0, out HTuple camParamOut);
@@ -966,6 +975,69 @@ namespace BaslerCamera
                 }
             }
         }
+        /// <summary>
+        /// 将 HALCON 拟合输入和最终位姿转换成毫米单位的三维场景，并在主界面线程打开独立预览窗体。
+        /// 从齐次变换的旋转部分取出平面局部 X、Y 轴在相机坐标系中的方向，用于保持预览与输出位姿一致。
+        /// </summary>
+        /// <param name="planePose">标定输出的 HALCON 位姿，将光平面局部坐标变换到相机坐标系，平移单位为米。</param>
+        /// <param name="pointXs">参与拟合的点在相机坐标系中的 X 坐标，单位为米。</param>
+        /// <param name="pointYs">与 X 坐标逐点对应的 Y 坐标，单位为米。</param>
+        /// <param name="pointZs">与 X 坐标逐点对应的 Z 坐标，单位为米。</param>
+        /// <remarks>
+        /// 调用期间输入元组必须有效，三个点坐标元组须非空且等长。窗口仅持有转换后的场景数据，
+        /// 重新标定时替换旧预览。预览出错会记录到主界面日志，已更新的标定位姿仍可保存。
+        /// </remarks>
+        private void ShowLightPlanePreview(HTuple planePose, HTuple pointXs, HTuple pointYs, HTuple pointZs)
+        {
+            LightPlanePreviewForm preview = null;
+            try
+            {
+                const double millimetersPerMeter = 1000.0;
+                int pointCount = pointXs.Length;
+                if (pointCount == 0 || pointYs.Length != pointCount || pointZs.Length != pointCount)
+                {
+                    throw new ArgumentException("拟合点的三个坐标元组必须非空且等长。");
+                }
+
+                double[] xs = pointXs.DArr;
+                double[] ys = pointYs.DArr;
+                double[] zs = pointZs.DArr;
+                // HALCON 的底层数组可能保留追加元组时分配的容量，按元组的实际长度读取。
+                var points = new Point3DCollection(pointCount);
+                for (int i = 0; i < pointCount; i++)
+                {
+                    points.Add(new Point3D(xs[i] * millimetersPerMeter, ys[i] * millimetersPerMeter, zs[i] * millimetersPerMeter));
+                }
+                points.Freeze();
+
+                HOperatorSet.PoseToHomMat3d(planePose, out HTuple planeToCamera);
+                using (planeToCamera)
+                {
+                    // HALCON 按行存储 3×4 矩阵。前三列是局部坐标轴，末列是平面原点在相机坐标系中的位置。
+                    double[] matrix = planeToCamera.DArr;
+                    var origin = new Point3D(matrix[3] * millimetersPerMeter, matrix[7] * millimetersPerMeter, matrix[11] * millimetersPerMeter);
+                    var axisX = new Vector3D(matrix[0], matrix[4], matrix[8]);
+                    var axisY = new Vector3D(matrix[1], matrix[5], matrix[9]);
+                    preview = new LightPlanePreviewForm(points, origin, axisX, axisY);
+                }
+
+                foreach (Form ownedForm in OwnedForms)
+                {
+                    if (ownedForm is LightPlanePreviewForm)
+                    {
+                        ownedForm.Close();
+                        break;
+                    }
+                }
+                preview.Show(this);
+            }
+            catch (Exception ex)
+            {
+                preview?.Dispose();
+                ShowMessage("光平面三维预览失败：" + ex.Message, Color.Red);
+            }
+        }
+
         private void button光面标定0_Click(object sender, EventArgs e)
         {
             if (ImagesCalib.Count > 0)
