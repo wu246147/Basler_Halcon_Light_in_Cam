@@ -8,14 +8,16 @@ namespace BaslerCamera
         private System.ComponentModel.IContainer components = null;
 
         /// <summary>
-        /// 清理所有正在使用的资源。
+        /// 释放主窗口持有的外参副本、组件以及图像和验收页的子控件。
         /// </summary>
         /// <param name="disposing">如果应释放托管资源，为 true；否则为 false。</param>
         protected override void Dispose(bool disposing)
         {
-            if (disposing && (components != null))
+            if (disposing)
             {
-                components.Dispose();
+                LightInCamPose?.Dispose();
+                LightInCamPose = null;
+                components?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -23,8 +25,8 @@ namespace BaslerCamera
         #region Windows 窗体设计器生成的代码
 
         /// <summary>
-        /// 设计器支持所需的方法 - 不要
-        /// 使用代码编辑器修改此方法的内容。
+        /// 初始化主窗口的固定布局、页签和事件绑定，为运行时图像和三维控件保留显示区域。
+        /// 由构造函数在 UI 线程调用一次，创建的子控件由主窗口管理。
         /// </summary>
         private void InitializeComponent()
         {
@@ -40,6 +42,14 @@ namespace BaslerCamera
             this.numericUpDown_time = new System.Windows.Forms.NumericUpDown();
             this.btn_GetCamExposure = new System.Windows.Forms.Button();
             this.panelWindow = new System.Windows.Forms.Panel();
+            this.viewTabs = new System.Windows.Forms.TabControl();
+            this.imageTab = new System.Windows.Forms.TabPage();
+            this.imageHost = new System.Windows.Forms.Panel();
+            this.acceptanceTab = new System.Windows.Forms.TabPage();
+            this.acceptancePanel = new BaslerCamera.LightPlaneAcceptancePanel();
+            this.lightPlanePreviewTab = new System.Windows.Forms.TabPage();
+            this.lightPlanePreviewHost = new System.Windows.Forms.Panel();
+            this.lightPlanePreviewHint = new System.Windows.Forms.Label();
             this.listBox图像列表 = new System.Windows.Forms.ListBox();
             this.label1 = new System.Windows.Forms.Label();
             this.textBox描述文件路径 = new System.Windows.Forms.TextBox();
@@ -63,6 +73,7 @@ namespace BaslerCamera
             this.numericUpDown_lightTime = new System.Windows.Forms.NumericUpDown();
             this.button保存内参 = new System.Windows.Forms.Button();
             this.button保存外参 = new System.Windows.Forms.Button();
+            this.button加载外参 = new System.Windows.Forms.Button();
             this.groupBox3 = new System.Windows.Forms.GroupBox();
             this.checkBox_mapImage = new System.Windows.Forms.CheckBox();
             this.checkBox手动输入 = new System.Windows.Forms.CheckBox();
@@ -111,10 +122,17 @@ namespace BaslerCamera
             this.Column2 = new System.Windows.Forms.DataGridViewTextBoxColumn();
             this.panel2 = new System.Windows.Forms.Panel();
             this.buttonTestCheck = new System.Windows.Forms.Button();
+            this.buttonLightPlaneAcceptance = new System.Windows.Forms.Button();
             this.buttonShowCheckImage = new System.Windows.Forms.Button();
             this.buttonLoadCheckImage = new System.Windows.Forms.Button();
             this.checkBox_openFrontLight = new System.Windows.Forms.CheckBox();
             ((System.ComponentModel.ISupportInitialize)(this.numericUpDown_time)).BeginInit();
+            this.panelWindow.SuspendLayout();
+            this.viewTabs.SuspendLayout();
+            this.imageTab.SuspendLayout();
+            this.acceptanceTab.SuspendLayout();
+            this.lightPlanePreviewTab.SuspendLayout();
+            this.lightPlanePreviewHost.SuspendLayout();
             this.groupBox1.SuspendLayout();
             this.panel1.SuspendLayout();
             ((System.ComponentModel.ISupportInitialize)(this.numericUpDown_提取阈值)).BeginInit();
@@ -238,9 +256,80 @@ namespace BaslerCamera
             | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
             this.panelWindow.Location = new System.Drawing.Point(12, 12);
+            this.panelWindow.Controls.Add(this.viewTabs);
             this.panelWindow.Name = "panelWindow";
             this.panelWindow.Size = new System.Drawing.Size(626, 532);
             this.panelWindow.TabIndex = 26;
+            //
+            // 主显示区页签
+            //
+            this.viewTabs.Controls.Add(this.imageTab);
+            this.viewTabs.Controls.Add(this.acceptanceTab);
+            this.viewTabs.Controls.Add(this.lightPlanePreviewTab);
+            this.viewTabs.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.viewTabs.Name = "viewTabs";
+            this.viewTabs.SelectedIndex = 0;
+            this.viewTabs.Size = new System.Drawing.Size(626, 532);
+            this.viewTabs.TabIndex = 0;
+            //
+            // 图像页
+            //
+            this.imageTab.Controls.Add(this.imageHost);
+            this.imageTab.Location = new System.Drawing.Point(4, 22);
+            this.imageTab.Name = "imageTab";
+            this.imageTab.Size = new System.Drawing.Size(618, 506);
+            this.imageTab.TabIndex = 0;
+            this.imageTab.Text = "图像";
+            //
+            // HALCON 图像宿主
+            //
+            this.imageHost.BackColor = System.Drawing.Color.Black;
+            this.imageHost.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.imageHost.Name = "imageHost";
+            this.imageHost.Size = new System.Drawing.Size(618, 506);
+            this.imageHost.TabIndex = 0;
+            //
+            // 独立验收页
+            //
+            this.acceptanceTab.Controls.Add(this.acceptancePanel);
+            this.acceptanceTab.Location = new System.Drawing.Point(4, 22);
+            this.acceptanceTab.Name = "acceptanceTab";
+            this.acceptanceTab.Size = new System.Drawing.Size(618, 506);
+            this.acceptanceTab.TabIndex = 1;
+            this.acceptanceTab.Text = "光平面独立验收";
+            //
+            // 独立验收控件
+            //
+            this.acceptancePanel.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.acceptancePanel.Name = "acceptancePanel";
+            this.acceptancePanel.Size = new System.Drawing.Size(618, 506);
+            this.acceptancePanel.TabIndex = 0;
+            //
+            // 光平面三维页
+            //
+            this.lightPlanePreviewTab.Controls.Add(this.lightPlanePreviewHost);
+            this.lightPlanePreviewTab.Location = new System.Drawing.Point(4, 22);
+            this.lightPlanePreviewTab.Name = "lightPlanePreviewTab";
+            this.lightPlanePreviewTab.Size = new System.Drawing.Size(618, 506);
+            this.lightPlanePreviewTab.TabIndex = 2;
+            this.lightPlanePreviewTab.Text = "光平面三维";
+            //
+            // Helix 三维宿主
+            //
+            this.lightPlanePreviewHost.Controls.Add(this.lightPlanePreviewHint);
+            this.lightPlanePreviewHost.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.lightPlanePreviewHost.Name = "lightPlanePreviewHost";
+            this.lightPlanePreviewHost.Size = new System.Drawing.Size(618, 506);
+            this.lightPlanePreviewHost.TabIndex = 0;
+            //
+            // 三维空白页提示
+            //
+            this.lightPlanePreviewHint.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.lightPlanePreviewHint.Name = "lightPlanePreviewHint";
+            this.lightPlanePreviewHint.Size = new System.Drawing.Size(618, 506);
+            this.lightPlanePreviewHint.TabIndex = 0;
+            this.lightPlanePreviewHint.Text = "完成光平面标定或独立验收后，在此查看三维结果。";
+            this.lightPlanePreviewHint.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
             // 
             // listBox图像列表
             // 
@@ -524,6 +613,16 @@ namespace BaslerCamera
             this.button保存外参.Text = "保存外参";
             this.button保存外参.UseVisualStyleBackColor = true;
             this.button保存外参.Click += new System.EventHandler(this.button保存外参_Click);
+            //
+            // 加载光平面外参按钮
+            //
+            this.button加载外参.Location = new System.Drawing.Point(175, 100);
+            this.button加载外参.Name = "button加载外参";
+            this.button加载外参.Size = new System.Drawing.Size(75, 23);
+            this.button加载外参.TabIndex = 32;
+            this.button加载外参.Text = "加载外参";
+            this.button加载外参.UseVisualStyleBackColor = true;
+            this.button加载外参.Click += new System.EventHandler(this.button加载外参_Click);
             // 
             // groupBox3
             // 
@@ -778,6 +877,7 @@ namespace BaslerCamera
             this.groupBox4.Controls.Add(this.label26);
             this.groupBox4.Controls.Add(this.label23);
             this.groupBox4.Controls.Add(this.button保存外参);
+            this.groupBox4.Controls.Add(this.button加载外参);
             this.groupBox4.Controls.Add(this.label17);
             this.groupBox4.Controls.Add(this.textBoxX);
             this.groupBox4.Controls.Add(this.label21);
@@ -987,6 +1087,7 @@ namespace BaslerCamera
             // 
             // Column2
             // 
+            this.Column2.AutoSizeMode = System.Windows.Forms.DataGridViewAutoSizeColumnMode.Fill;
             this.Column2.HeaderText = "消息";
             this.Column2.MinimumWidth = 6;
             this.Column2.Name = "Column2";
@@ -999,16 +1100,18 @@ namespace BaslerCamera
             this.panel2.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.panel2.BackColor = System.Drawing.Color.Transparent;
             this.panel2.Controls.Add(this.buttonTestCheck);
+            this.panel2.Controls.Add(this.buttonLightPlaneAcceptance);
             this.panel2.Controls.Add(this.buttonShowCheckImage);
             this.panel2.Controls.Add(this.buttonLoadCheckImage);
             this.panel2.Location = new System.Drawing.Point(652, 638);
             this.panel2.Name = "panel2";
             this.panel2.Size = new System.Drawing.Size(343, 43);
             this.panel2.TabIndex = 41;
+            this.panel2.Visible = false;
             // 
             // buttonTestCheck
             // 
-            this.buttonTestCheck.Location = new System.Drawing.Point(260, 10);
+            this.buttonTestCheck.Location = new System.Drawing.Point(169, 10);
             this.buttonTestCheck.Name = "buttonTestCheck";
             this.buttonTestCheck.Size = new System.Drawing.Size(75, 23);
             this.buttonTestCheck.TabIndex = 39;
@@ -1016,9 +1119,19 @@ namespace BaslerCamera
             this.buttonTestCheck.UseVisualStyleBackColor = true;
             this.buttonTestCheck.Click += new System.EventHandler(this.buttonTestCheck_Click);
             // 
+            // 光平面独立验收按钮
+            //
+            this.buttonLightPlaneAcceptance.Location = new System.Drawing.Point(250, 10);
+            this.buttonLightPlaneAcceptance.Name = "buttonLightPlaneAcceptance";
+            this.buttonLightPlaneAcceptance.Size = new System.Drawing.Size(91, 23);
+            this.buttonLightPlaneAcceptance.TabIndex = 42;
+            this.buttonLightPlaneAcceptance.Text = "光平面独立验收";
+            this.buttonLightPlaneAcceptance.UseVisualStyleBackColor = true;
+            this.buttonLightPlaneAcceptance.Click += new System.EventHandler(this.buttonLightPlaneAcceptance_Click);
+            //
             // buttonShowCheckImage
             // 
-            this.buttonShowCheckImage.Location = new System.Drawing.Point(132, 10);
+            this.buttonShowCheckImage.Location = new System.Drawing.Point(88, 10);
             this.buttonShowCheckImage.Name = "buttonShowCheckImage";
             this.buttonShowCheckImage.Size = new System.Drawing.Size(75, 23);
             this.buttonShowCheckImage.TabIndex = 39;
@@ -1066,6 +1179,12 @@ namespace BaslerCamera
             this.Load += new System.EventHandler(this.mainForm_Load);
             this.Paint += new System.Windows.Forms.PaintEventHandler(this.FormBaslerCam_Paint);
             ((System.ComponentModel.ISupportInitialize)(this.numericUpDown_time)).EndInit();
+            this.panelWindow.ResumeLayout(false);
+            this.viewTabs.ResumeLayout(false);
+            this.imageTab.ResumeLayout(false);
+            this.acceptanceTab.ResumeLayout(false);
+            this.lightPlanePreviewTab.ResumeLayout(false);
+            this.lightPlanePreviewHost.ResumeLayout(false);
             this.groupBox1.ResumeLayout(false);
             this.groupBox1.PerformLayout();
             this.panel1.ResumeLayout(false);
@@ -1093,6 +1212,22 @@ namespace BaslerCamera
         private System.Windows.Forms.NumericUpDown numericUpDown_time;
         private System.Windows.Forms.Button btn_GetCamExposure;
         private System.Windows.Forms.Panel panelWindow;
+        /// <summary>主窗口图像、验收和三维显示共用的页签。</summary>
+        private System.Windows.Forms.TabControl viewTabs;
+        /// <summary>主窗口的图像页签。</summary>
+        private System.Windows.Forms.TabPage imageTab;
+        /// <summary>运行时 HALCON 图像控件的设计器预留区域。</summary>
+        private System.Windows.Forms.Panel imageHost;
+        /// <summary>主窗口的独立验收页签。</summary>
+        private System.Windows.Forms.TabPage acceptanceTab;
+        /// <summary>验收配对、逐图结果和整批统计的可设计控件。</summary>
+        private LightPlaneAcceptancePanel acceptancePanel;
+        /// <summary>标定和验收共用的三维页签。</summary>
+        private System.Windows.Forms.TabPage lightPlanePreviewTab;
+        /// <summary>运行时 Helix 视图的设计器预留区域。</summary>
+        private System.Windows.Forms.Panel lightPlanePreviewHost;
+        /// <summary>三维页尚无场景时的提示。</summary>
+        private System.Windows.Forms.Label lightPlanePreviewHint;
         private System.Windows.Forms.ListBox listBox图像列表;
         private System.Windows.Forms.Label label1;
         private System.Windows.Forms.TextBox textBox描述文件路径;
@@ -1106,6 +1241,8 @@ namespace BaslerCamera
         private System.Windows.Forms.Button button保存全部图像;
         private System.Windows.Forms.Button button保存图像;
         private System.Windows.Forms.Button button保存外参;
+        /// <summary>从 HALCON 位姿文件加载主窗口光平面外参的按钮。</summary>
+        private System.Windows.Forms.Button button加载外参;
         private System.Windows.Forms.GroupBox groupBox3;
         private System.Windows.Forms.Label label16;
         private System.Windows.Forms.Label label10;
@@ -1162,6 +1299,8 @@ namespace BaslerCamera
         private System.Windows.Forms.DataGridViewTextBoxColumn Column2;
         private System.Windows.Forms.Panel panel2;
         private System.Windows.Forms.Button buttonTestCheck;
+        /// <summary>切换到主窗口的光平面独立验收页。</summary>
+        private System.Windows.Forms.Button buttonLightPlaneAcceptance;
         private System.Windows.Forms.Button buttonShowCheckImage;
         private System.Windows.Forms.Button buttonLoadCheckImage;
         private System.Windows.Forms.CheckBox checkBox_mapImage;

@@ -75,7 +75,15 @@
     <Compile Include="FormBaslerCam.Designer.cs">
       <DependentUpon>FormBaslerCam.cs</DependentUpon>
     </Compile>
-    <Compile Include="LightPlanePreviewForm.cs" />
+    <Compile Include="LightPlanePreviewControl.cs" />
+    <Compile Include="LightPlaneImageProcessing.cs" />
+    <Compile Include="LightPlaneAcceptance.cs" />
+    <Compile Include="LightPlaneAcceptancePanel.cs">
+      <SubType>UserControl</SubType>
+    </Compile>
+    <Compile Include="LightPlaneAcceptancePanel.Designer.cs">
+      <DependentUpon>LightPlaneAcceptancePanel.cs</DependentUpon>
+    </Compile>
     <Compile Include="MVCamera.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

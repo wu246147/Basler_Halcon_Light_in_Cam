@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.Windows.Forms;
 using Basler.Pylon;
@@ -14,6 +15,8 @@ using System.Xml.Linq;
 using static System.Windows.Forms.LinkLabel;
 using System.Data.Common;
 using System.Text;
+using System.Threading.Tasks;
+using System.Linq;
 using static System.Net.Mime.MediaTypeNames;
 using static System.Windows.Forms.VisualStyles.VisualStyleElement.Button;
 
@@ -28,35 +31,36 @@ namespace BaslerCamera
 
         bool isMapImage = false;
 
+        /// <summary>当前三维控件，由三维页持有。替换场景时释放旧控件。</summary>
+        private LightPlanePreviewControl lightPlanePreview;
+        /// <summary>当前场景来自验收时为真，验收批次失效时据此清除场景。</summary>
+        private bool previewFromAcceptance;
+        /// <summary>最后成功加载的 HALCON 内参文件路径，供 CSV 追溯。</summary>
+        private string acceptanceCameraPath;
+        /// <summary>当前外参来自文件时的路径，界面标定生成时为空。</summary>
+        private string acceptancePlanePath;
+        /// <summary>本次界面拟合实际使用的板图身份，使用弱引用避免额外保留原始图像。</summary>
+        private IReadOnlyList<WeakReference<HObject>> currentFitBoards = Array.Empty<WeakReference<HObject>>();
+
         Stopwatch stopWatch = new Stopwatch();
+        /// <summary>
+        /// 创建可在 WinForms 设计器编辑的主窗口控件和布局。
+        /// 窗体实际加载后才接入 HALCON 图像显示和验收回调。
+        /// </summary>
         public FormBaslerCam()
         {
             InitializeComponent();
-            dataGridViewLog.Columns[1].Width = panelWindow.Width - dataGridViewLog.Columns[0].Width - 23;
-            ButtonsEnable(false);
-
-            HalconDotNet.HWindowControl hWindowControl1 = new HalconDotNet.HWindowControl();
-            //hWindowControl1.BackColor = System.Drawing.Color.Black;
-            //hWindowControl1.BorderColor = System.Drawing.Color.Black;
-            //hWindowControl1.ImagePart = new System.Drawing.Rectangle(0, 0, 640, 480);
-            hWindowControl1.Location = new System.Drawing.Point(0, 0);
-            //hWindowControl1.Name = "hWindowControl1";
-            hWindowControl1.Size = panelWindow.Size;
-            //hWindowControl1.TabIndex = 0;
-            hWindowControl1.WindowSize = panelWindow.Size;
-            panelWindow.Controls.Add(hWindowControl1);
-            hWindowControl1.Anchor = panelWindow.Anchor;
-            HOperatorSet.SetWindowAttr("background_color", "black");
-            HOperatorSet.OpenWindow(-1, -1, hWindowControl1.Width - 4, hWindowControl1.Height - 4, hWindowControl1.HalconWindow, "", "", out hv_WindowHandle);
-            hWindowControl1.SizeChanged += HWindowControl1_SizeChanged;
         }
 
+        /// <summary>随图像显示区域尺寸变化更新 HALCON 子窗口，以像素为单位保留边框。</summary>
+        /// <param name="sender">图像容器中的 HALCON 显示控件。</param>
+        /// <param name="e">控件大小变化事件数据。</param>
         private void HWindowControl1_SizeChanged(object sender, EventArgs e)
         {
             HWindowControl hWindowControl1 = (HWindowControl)sender;
-            HOperatorSet.SetWindowExtents(hv_WindowHandle, -1, -1, hWindowControl1.Width - 4, hWindowControl1.Height - 4);
+            HOperatorSet.SetWindowExtents(hv_WindowHandle, -1, -1, Math.Max(1, hWindowControl1.Width - 4),
+                Math.Max(1, hWindowControl1.Height - 4));
 
-            dataGridViewLog.Columns[1].Width = panelWindow.Width - dataGridViewLog.Columns[0].Width - 23;
         }
 
         private void btn_FindCam_Click(object sender, EventArgs e)
@@ -90,54 +94,197 @@ namespace BaslerCamera
         Dictionary<string, HObject> ImagesCalib = new Dictionary<string, HObject>();
         Dictionary<string, HObject> ImagesLight = new Dictionary<string, HObject>();
         int Image序号 = -1;
+        /// <summary>
+        /// 按主窗口设置采集板图和激光图，并将成功配对加入现有标定列表。
+        /// </summary>
+        /// <param name="sender">触发单次采集的控件。连续采集停止时可传空值。</param>
+        /// <param name="e">按钮事件数据。连续采集停止时可传空值。</param>
+        /// <remarks>在 UI 线程运行，图像采集成功后由标定列表接管图像。</remarks>
         private void btn_OneShot_Click(object sender, EventArgs e)
         {
-            cam.SetLine2Inverter(false);
-            cam.SetLine1Inverter(false);
-            Thread.Sleep(100);
-
-            if (cam.SetExposure((float)numericUpDown_time.Value))
+            if (!TryCaptureLightPlanePair(out HImage board, out HImage profile, out string error))
             {
-                cam.SetLine2Inverter(true);
-                if (cam.OneShot(out HImage ho_Image))
+                ShowMessage(error, Color.Red);
+                return;
+            }
+
+            Image序号++;
+            string key = Image序号.ToString();
+            ImagesCalib.Add(key, board);
+            ImagesLight.Add(key, profile);
+            listBox图像列表.Items.Add(key);
+            listBox图像列表.SelectedIndex = listBox图像列表.Items.Count - 1;
+        }
+
+        /// <summary>
+        /// 使用当前曝光和照明顺序在同一静止板位采集两帧，依次开启环形光和激光。
+        /// 采集失败时释放已取得的图像并尝试关闭两路照明。
+        /// </summary>
+        /// <param name="board">成功时返回板图，由调用方释放。失败时为空。</param>
+        /// <param name="profile">成功时返回激光图，由调用方释放。失败时为空。</param>
+        /// <param name="error">失败步骤及相机错误信息，成功时为空字符串。</param>
+        /// <returns>两次曝光设置及图像采集均成功时为真。</returns>
+        /// <remarks>须在主窗口 UI 线程调用。采集期间保持板静止，避免同时使用相机的其他采集入口。</remarks>
+        private bool TryCaptureLightPlanePair(out HImage board, out HImage profile, out string error)
+        {
+            board = null;
+            profile = null;
+            error = string.Empty;
+            bool captured = false;
+            try
+            {
+                cam.SetLine2Inverter(false);
+                cam.SetLine1Inverter(false);
+                Thread.Sleep(100);
+                if (!cam.SetExposure((float)numericUpDown_time.Value))
                 {
-                    cam.SetLine2Inverter(false);
-                    Thread.Sleep(100);
-
-                    if (cam.SetExposure((float)numericUpDown_lightTime.Value))
-                    {
-                        cam.SetLine1Inverter(true);
-
-                        if (cam.OneShot(out HImage ho_ImageLight))
-                        {
-                            cam.SetLine1Inverter(false);
-                            Thread.Sleep(100);
-
-                            Image序号++;
-
-                            ImagesCalib.Add(Image序号.ToString(), ho_Image);
-                            ImagesLight.Add(Image序号.ToString(), ho_ImageLight);
-                            listBox图像列表.Items.Add(Image序号.ToString());
-                            listBox图像列表.SelectedIndex = listBox图像列表.Items.Count - 1;
-                        }
-                        else
-                        {
-                            ShowMessage($"图像采集失败：" + cam.ErrMsg, Color.Red);
-                        }
-                    }
-                    else
-                    {
-                        ShowMessage("曝光设置失败:" + cam.ErrMsg, Color.Red);
-                    }
+                    error = "板图曝光设置失败：" + cam.ErrMsg;
+                    return false;
                 }
-                else
+                cam.SetLine2Inverter(true);
+                if (!cam.OneShot(out board))
                 {
-                    ShowMessage($"图像采集失败：" + cam.ErrMsg, Color.Red);
+                    error = "板图采集失败：" + cam.ErrMsg;
+                    return false;
+                }
+                cam.SetLine2Inverter(false);
+                Thread.Sleep(100);
+
+                if (!cam.SetExposure((float)numericUpDown_lightTime.Value))
+                {
+                    error = "激光图曝光设置失败：" + cam.ErrMsg;
+                    return false;
+                }
+                cam.SetLine1Inverter(true);
+                if (!cam.OneShot(out profile))
+                {
+                    error = "激光图采集失败：" + cam.ErrMsg;
+                    return false;
+                }
+                cam.SetLine1Inverter(false);
+                Thread.Sleep(100);
+                captured = true;
+                return true;
+            }
+            finally
+            {
+                if (!captured)
+                {
+                    board?.Dispose();
+                    profile?.Dispose();
+                    board = null;
+                    profile = null;
+                    cam.SetLine1Inverter(false);
+                    cam.SetLine2Inverter(false);
                 }
             }
-            else
+        }
+
+        /// <summary>
+        /// 在主窗口切换到光平面独立验收页，保留当前批次与图像页的状态。
+        /// </summary>
+        /// <param name="sender">触发操作的验收按钮。</param>
+        /// <param name="e">按钮事件数据。</param>
+        private void buttonLightPlaneAcceptance_Click(object sender, EventArgs e)
+        {
+            viewTabs.SelectedTab = acceptanceTab;
+        }
+
+        /// <summary>主窗口的描述文件、灰度或内参模式变化后，让旧验收结果失效。</summary>
+        /// <param name="sender">参数变化的主窗口控件。</param>
+        /// <param name="e">控件变化事件数据。</param>
+        private void AcceptanceParametersChanged(object sender, EventArgs e)
+        {
+            acceptancePanel.ResetParameters();
+        }
+
+        /// <summary>
+        /// 在 UI 线程复制主窗口当前内参及完整精度外参，在后台对独立配对运行验证。
+        /// 从只读外参栏对应的内部位姿复制，保留 HALCON 的姿态类型和未舍入的参数。
+        /// </summary>
+        /// <param name="independent">是否已确认这批配对未用于待验外参的拟合。</param>
+        /// <param name="pairs">待测的只读配对列表，测量期间输入文件应保持稳定。</param>
+        /// <returns>包含逐图误差与三维场景几何的验证快照。</returns>
+        /// <exception cref="InvalidOperationException">主窗口缺少已加载的内参、有效外参或标定板描述时抛出。</exception>
+        /// <remarks>位姿、内参与图像引用在计算完成或失败后释放，后台计算不访问控件。</remarks>
+        private async Task<LightPlaneAcceptance> RunLightPlaneAcceptanceAsync(bool independent, IReadOnlyList<LightPlaneAcceptancePair> pairs)
+        {
+            if (LightInCamPose == null)
             {
-                ShowMessage("曝光设置失败:" + cam.ErrMsg, Color.Red);
+                throw new InvalidOperationException("请先标定光平面，或通过主窗口的「加载外参」加载位姿。");
+            }
+            if (hv_CameraParameters == null || checkBox手动输入.Checked)
+            {
+                throw new InvalidOperationException("请在主窗口加载与图像匹配的相机内参。");
+            }
+
+            string description = textBox描述文件路径.Text.Trim();
+            if (!File.Exists(description))
+            {
+                throw new InvalidOperationException("请在主窗口选择有效的标定板描述文件。");
+            }
+
+            description = Path.GetFullPath(description);
+            string planePath = acceptancePlanePath;
+            string cameraPath = acceptanceCameraPath;
+            int minGray = (int)numericUpDown_提取阈值.Value;
+            bool includesFitImages = currentFitBoards.Any(reference =>
+                reference.TryGetTarget(out HObject board) && pairs.Any(pair => pair.UsesBoard(board)));
+            using (HTuple plane = new HTuple(LightInCamPose))
+            using (HTuple cameraType = new HTuple("area_scan_division"))
+            using (HTuple camera = hv_CameraParameters.Length == 8
+                ? cameraType.TupleConcat(hv_CameraParameters) : new HTuple(hv_CameraParameters))
+            {
+                var inputs = new List<LightPlaneAcceptancePair>(pairs.Count);
+                try
+                {
+                    foreach (LightPlaneAcceptancePair pair in pairs)
+                    {
+                        inputs.Add(pair.CopyForMeasurement());
+                    }
+                    return await Task.Run(() => LightPlaneAcceptance.Run(plane, camera, planePath, cameraPath,
+                        description, minGray, independent, inputs, includesFitImages)).ConfigureAwait(false);
+                }
+                finally
+                {
+                    foreach (LightPlaneAcceptancePair input in inputs)
+                    {
+                        input.Dispose();
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 按主窗口图像列表的顺序取得现有完整配对，为新加入验收的图像建立独立引用。
+        /// 重复点击时，仅添加尚未进入验收列表的板图及对应激光图。
+        /// </summary>
+        /// <param name="existingPairs">验收列表已有的配对，用于按主窗口板图对象识别重复项。</param>
+        /// <returns>待加入的配对，调用方接管其图像引用。没有新配对时返回空集合。</returns>
+        /// <remarks>必须在 UI 线程调用。建立图像引用失败时释放本次已建立的引用并报告错误。</remarks>
+        private IReadOnlyList<LightPlaneAcceptancePair> SnapshotCurrentAcceptancePairs(IReadOnlyList<LightPlaneAcceptancePair> existingPairs)
+        {
+            var additions = new List<LightPlaneAcceptancePair>();
+            try
+            {
+                foreach (string key in listBox图像列表.Items)
+                {
+                    if (ImagesCalib.TryGetValue(key, out HObject board) &&
+                        ImagesLight.TryGetValue(key, out HObject profile) &&
+                        !existingPairs.Any(pair => pair.UsesBoard(board)))
+                    {
+                        additions.Add(new LightPlaneAcceptancePair(key, board, profile));
+                    }
+                }
+                return additions;
+            }
+            catch
+            {
+                foreach (LightPlaneAcceptancePair pair in additions)
+                {
+                    pair.Dispose();
+                }
+                throw;
             }
         }
 
@@ -288,12 +435,21 @@ namespace BaslerCamera
         }
 
 
+        /// <summary>
+        /// 在 HALCON 图像页按窗口比例显示图像。主界面主动显示图像时切到图像页，
+        /// 相机后台帧更新仅刷新图像内容。
+        /// </summary>
+        /// <param name="hObject">借用的 HALCON 图像，调用期间须有效。为空时清除当前图像。</param>
         void ShowImage(HObject hObject)
         {
             if (hObject == null)
             {
                 HOperatorSet.ClearWindow(hv_WindowHandle);
                 return;
+            }
+            if (!viewTabs.InvokeRequired)
+            {
+                viewTabs.SelectedTab = imageTab;
             }
             //if (hObject is HImage)
             {
@@ -350,9 +506,36 @@ namespace BaslerCamera
 
         }
 
+        /// <summary>
+        /// 窗体实际加载时接入验收回调，并在设计器预留的图像容器中创建 HALCON 显示窗口。
+        /// 设计器只加载固定控件，不创建 HALCON 原生窗口。
+        /// </summary>
+        /// <param name="sender">正在加载的主窗口。</param>
+        /// <param name="e">窗体加载事件数据。</param>
+        /// <remarks>在主窗口 STA 线程调用，图像宿主负责管理运行时创建的显示控件。</remarks>
         private void mainForm_Load(object sender, EventArgs e)
         {
+            if (DesignMode || LicenseManager.UsageMode == LicenseUsageMode.Designtime)
+            {
+                return;
+            }
 
+            ButtonsEnable(false);
+            acceptancePanel.ConfigureRuntime(SnapshotCurrentAcceptancePairs, RunLightPlaneAcceptanceAsync,
+                SetAcceptancePreview, () => viewTabs.SelectedTab = lightPlanePreviewTab);
+            textBox描述文件路径.TextChanged += AcceptanceParametersChanged;
+            numericUpDown_提取阈值.ValueChanged += AcceptanceParametersChanged;
+            checkBox手动输入.CheckedChanged += AcceptanceParametersChanged;
+
+            var imageWindow = new HWindowControl { Dock = DockStyle.Fill };
+            imageHost.Controls.Add(imageWindow);
+            // 即使设计器把默认页签调为验收页，也要先创建句柄供标定时叠加图像坐标。
+            _ = imageWindow.Handle;
+            imageWindow.WindowSize = imageWindow.Size;
+            HOperatorSet.SetWindowAttr("background_color", "black");
+            HOperatorSet.OpenWindow(-1, -1, Math.Max(1, imageWindow.Width - 4), Math.Max(1, imageWindow.Height - 4),
+                imageWindow.HalconWindow, "", "", out hv_WindowHandle);
+            imageWindow.SizeChanged += HWindowControl1_SizeChanged;
         }
 
 
@@ -396,6 +579,10 @@ namespace BaslerCamera
                 textBox焦距.Enabled = false;
             }
         }
+        /// <summary>选择 HALCON 内参文件，更新主窗口参数并使旧验收结果失效。</summary>
+        /// <param name="sender">加载内参按钮。</param>
+        /// <param name="e">按钮事件数据。</param>
+        /// <remarks>在 UI 线程运行，对话框取消或加载失败时保留当前界面参数。</remarks>
         private void button加载内参_Click(object sender, EventArgs e)
         {
             OpenFileDialog openFileDialog = new OpenFileDialog();
@@ -407,6 +594,8 @@ namespace BaslerCamera
                 {
                     HOperatorSet.ReadCamPar(openFileDialog.FileName, out hv_CameraParameters);
                     ShowCameraParameters();
+                    acceptanceCameraPath = openFileDialog.FileName;
+                    acceptancePanel.ResetParameters();
 
                 }
                 catch (Exception ex)
@@ -623,6 +812,12 @@ namespace BaslerCamera
             listBox图像列表.Items.Clear();
             Image序号 = -1;
         }
+        /// <summary>
+        /// 选择板图并按配对文件名查找激光图，加载成功的配对归入主窗口标定列表。
+        /// </summary>
+        /// <param name="sender">触发导入的按钮。</param>
+        /// <param name="e">按钮事件数据。</param>
+        /// <remarks>在 UI 线程更新标定列表。单组导入失败时记录原因后继续其余文件。</remarks>
         private void button加载图像_Click(object sender, EventArgs e)
         {
             OpenFileDialog openFileDialog = new OpenFileDialog();
@@ -635,8 +830,7 @@ namespace BaslerCamera
                 {
                     try
                     {
-                        int index = imagePath.LastIndexOf("_0.");
-                        string lightPath = imagePath.Substring(0, index) + "_1" + imagePath.Substring(index + 2);
+                        string lightPath = LightPlaneImageProcessing.GetProfilePath(imagePath);
                         if (File.Exists(lightPath))
                         {
                             HOperatorSet.ReadImage(out HObject ho_Image, imagePath);
@@ -795,30 +989,28 @@ namespace BaslerCamera
 
         /// <summary>
         /// 在主界面线程处理光面标定。逐组提取标定板上的激光点，将点转换到相机坐标系，
-        /// 完成拟合后更新外参和图像上的坐标标记，并弹出光平面三维预览。
+        /// 完成拟合后记录实际参与拟合的图像，更新外参与图像坐标标记，并切换到光平面三维页。
         /// </summary>
         /// <param name="sender">触发标定的按钮，处理过程无需读取该对象。</param>
         /// <param name="e">按钮的单击事件数据，处理过程无须读取其内容。</param>
         /// <remarks>没有标定图像时直接返回。单组图像识别失败或标定过程异常时，在主界面日志中记录错误。</remarks>
+        /// <summary>
+        /// 用标定列表中的板图定位各组板面并反投影板区激光，经相机坐标汇总后拟合光平面并显示结果。
+        /// </summary>
+        /// <param name="sender">触发标定的按钮。</param>
+        /// <param name="e">按钮事件数据。</param>
+        /// <remarks>在 UI 线程使用主窗口内参及标定组，更新拟合结果和显示。空列表及求解错误通过原有界面提示处理。</remarks>
         private void button光面标定_Click(object sender, EventArgs e)
         {
             if (ImagesCalib.Count > 0)
             {
                 try
                 {
-                    HTuple hv_TmpCtrl_FindCalObjParNames = new HTuple();
-                    hv_TmpCtrl_FindCalObjParNames[0] = "gap_tolerance";
-                    hv_TmpCtrl_FindCalObjParNames[1] = "alpha";
-                    hv_TmpCtrl_FindCalObjParNames[2] = "skip_find_caltab";
-                    HTuple hv_TmpCtrl_FindCalObjParValues = new HTuple();
-                    hv_TmpCtrl_FindCalObjParValues[0] = 1;
-                    hv_TmpCtrl_FindCalObjParValues[1] = 1;
-                    hv_TmpCtrl_FindCalObjParValues[2] = "false";
-
                     HTuple width = new HTuple(), height = new HTuple();
                     HTuple hv_CalibHandle = null;
                     HTuple hv_Calib0InCameraPose = null;
                     HTuple hv_Xs = new HTuple(), hv_Ys = new HTuple(), hv_Zs = new HTuple();
+                    var fittedBoards = new List<WeakReference<HObject>>();
                     int id = 0;
                     foreach (string item in ImagesCalib.Keys)
                     {
@@ -851,8 +1043,8 @@ namespace BaslerCamera
                                 hLightImage = hMappedLightImage;
 
                             }
-                            HOperatorSet.FindCalibObject(hImage, hv_CalibHandle, 0, 0, id, hv_TmpCtrl_FindCalObjParNames, hv_TmpCtrl_FindCalObjParValues);
-                            HOperatorSet.GetCalibDataObservPoints(hv_CalibHandle, 0, 0, id, out HTuple hv_TmpCtrl_MarkRows, out HTuple hv_TmpCtrl_MarkColumns, out HTuple hv_TmpCtrl_Ind, out HTuple hv_CalibInCameraPose);
+                            LightPlaneImageProcessing.FindBoardObservation(hImage, hv_CalibHandle, id,
+                                out HTuple hv_TmpCtrl_MarkRows, out HTuple hv_TmpCtrl_MarkColumns, out HTuple hv_CalibInCameraPose);
 
                             HTuple hv_X, hv_Y, hv_Z;
                             try
@@ -871,6 +1063,7 @@ namespace BaslerCamera
                                 hv_Xs.Append(c_X);
                                 hv_Ys.Append(c_Y);
                                 hv_Zs.Append(c_Z);
+                                fittedBoards.Add(new WeakReference<HObject>(ImagesCalib[item]));
                             }
                             id++;
                         }
@@ -945,6 +1138,7 @@ namespace BaslerCamera
                     {
                         //显示数据
                         ShowCamPose(hv_LightPlaneInCameraPoseNew);
+                        currentFitBoards = fittedBoards;
                         ShowMessage(hv_LightPlaneInCameraPoseNew.ToString());
                         ShowLightPlanePreview(hv_LightPlaneInCameraPoseNew, hv_Xs, hv_Ys, hv_Zs);
 
@@ -976,7 +1170,7 @@ namespace BaslerCamera
             }
         }
         /// <summary>
-        /// 将 HALCON 拟合输入和最终位姿转换成毫米单位的三维场景，并在主界面线程打开独立预览窗体。
+        /// 将 HALCON 拟合输入和最终位姿转换成毫米单位的场景，并在主窗口切换到共用的三维页。
         /// 从齐次变换的旋转部分取出平面局部 X、Y 轴在相机坐标系中的方向，用于保持预览与输出位姿一致。
         /// </summary>
         /// <param name="planePose">标定输出的 HALCON 位姿，将光平面局部坐标变换到相机坐标系，平移单位为米。</param>
@@ -984,12 +1178,11 @@ namespace BaslerCamera
         /// <param name="pointYs">与 X 坐标逐点对应的 Y 坐标，单位为米。</param>
         /// <param name="pointZs">与 X 坐标逐点对应的 Z 坐标，单位为米。</param>
         /// <remarks>
-        /// 调用期间输入元组必须有效，三个点坐标元组须非空且等长。窗口仅持有转换后的场景数据，
+        /// 在 UI 线程调用。三个点坐标元组须非空且等长，三维页仅持有转换后的场景数据。
         /// 重新标定时替换旧预览。预览出错会记录到主界面日志，已更新的标定位姿仍可保存。
         /// </remarks>
         private void ShowLightPlanePreview(HTuple planePose, HTuple pointXs, HTuple pointYs, HTuple pointZs)
         {
-            LightPlanePreviewForm preview = null;
             try
             {
                 const double millimetersPerMeter = 1000.0;
@@ -1018,24 +1211,55 @@ namespace BaslerCamera
                     var origin = new Point3D(matrix[3] * millimetersPerMeter, matrix[7] * millimetersPerMeter, matrix[11] * millimetersPerMeter);
                     var axisX = new Vector3D(matrix[0], matrix[4], matrix[8]);
                     var axisY = new Vector3D(matrix[1], matrix[5], matrix[9]);
-                    preview = new LightPlanePreviewForm(points, origin, axisX, axisY);
+                    ReplaceLightPlanePreview(new LightPlanePreviewControl(new[] { points }, origin, axisX, axisY), false);
                 }
-
-                foreach (Form ownedForm in OwnedForms)
-                {
-                    if (ownedForm is LightPlanePreviewForm)
-                    {
-                        ownedForm.Close();
-                        break;
-                    }
-                }
-                preview.Show(this);
+                viewTabs.SelectedTab = lightPlanePreviewTab;
             }
             catch (Exception ex)
             {
-                preview?.Dispose();
                 ShowMessage("光平面三维预览失败：" + ex.Message, Color.Red);
             }
+        }
+
+        /// <summary>
+        /// 在共用三维页更新验收场景。验收结果失效时，仅清除该批次的旧场景。
+        /// </summary>
+        /// <param name="preview">待接管的验收三维控件，为空时请求清除验收场景。</param>
+        /// <remarks>由验收页在 UI 线程调用，传入控件后由主窗口接管其生命周期。</remarks>
+        private void SetAcceptancePreview(LightPlanePreviewControl preview)
+        {
+            if (preview != null || previewFromAcceptance)
+            {
+                ReplaceLightPlanePreview(preview, true);
+            }
+        }
+
+        /// <summary>
+        /// 在主窗口三维页接管新场景，释放被替换的控件，并根据场景是否存在显示空白页提示。
+        /// </summary>
+        /// <param name="preview">新的三维控件，为空时清除当前场景。</param>
+        /// <param name="fromAcceptance">场景是否由独立验收生成，用于后续判断验收结果失效的影响范围。</param>
+        /// <remarks>在 UI 线程调用。添加新控件失败时释放该控件并传播异常。</remarks>
+        private void ReplaceLightPlanePreview(LightPlanePreviewControl preview, bool fromAcceptance)
+        {
+            if (preview != null)
+            {
+                try
+                {
+                    lightPlanePreviewHost.Controls.Add(preview);
+                    preview.BringToFront();
+                }
+                catch
+                {
+                    preview.Dispose();
+                    throw;
+                }
+            }
+
+            lightPlanePreview?.Dispose();
+            lightPlanePreview = preview;
+            previewFromAcceptance = preview != null && fromAcceptance;
+            lightPlanePreviewHint.Visible = preview == null;
         }
 
         private void button光面标定0_Click(object sender, EventArgs e)
@@ -1172,16 +1396,49 @@ namespace BaslerCamera
             }
         }
 
+        /// <summary>当前外参栏对应的高精度 HALCON 位姿，由主窗口持有并用于保存与验收。</summary>
         HTuple LightInCamPose = null;
-        private void ShowCamPose(HTuple hv_Pose)
+
+        /// <summary>
+        /// 将标定得到或文件加载的 HALCON 位姿写入主窗口外参栏，并保存原位姿的精确副本。
+        /// 界面统一以毫米和 gba 欧拉角显示，计算与保存继续使用原位姿类型。
+        /// </summary>
+        /// <param name="hv_Pose">借用的七元素 HALCON 位姿，平移单位为米。</param>
+        /// <param name="sourcePath">加载外参的文件路径，界面标定产生的位姿使用空值。</param>
+        /// <exception cref="InvalidDataException">位姿为空、元素数无效或含非有限值。</exception>
+        /// <remarks>在 UI 线程调用，替换后释放上一份副本，并清除旧验收结果、三维场景与拟合图像记录。</remarks>
+        private void ShowCamPose(HTuple hv_Pose, string sourcePath = null)
         {
-            textBoxX.Text = $"{hv_Pose[0].D * 1000:G6}";
-            textBoxY.Text = $"{hv_Pose[1].D * 1000:G6}";
-            textBoxZ.Text = $"{hv_Pose[2].D * 1000:G6}";
-            textBoxRX.Text = $"{hv_Pose[3].D:G6}";
-            textBoxRY.Text = $"{hv_Pose[4].D:G6}";
-            textBoxRZ.Text = $"{hv_Pose[5].D:G6}";
-            LightInCamPose = hv_Pose;
+            if (hv_Pose == null || hv_Pose.Length != 7)
+            {
+                throw new InvalidDataException("光平面外参必须为七元素 HALCON 位姿。");
+            }
+            for (int i = 0; i < hv_Pose.Length; i++)
+            {
+                double value = hv_Pose[i].D;
+                if (double.IsNaN(value) || double.IsInfinity(value))
+                {
+                    throw new InvalidDataException("光平面外参含无效数值。");
+                }
+            }
+
+            HOperatorSet.ConvertPoseType(hv_Pose, "Rp+T", "gba", "point", out HTuple displayedPose);
+            using (displayedPose)
+            {
+                textBoxX.Text = $"{displayedPose[0].D * 1000:G6}";
+                textBoxY.Text = $"{displayedPose[1].D * 1000:G6}";
+                textBoxZ.Text = $"{displayedPose[2].D * 1000:G6}";
+                textBoxRX.Text = $"{displayedPose[3].D:G6}";
+                textBoxRY.Text = $"{displayedPose[4].D:G6}";
+                textBoxRZ.Text = $"{displayedPose[5].D:G6}";
+            }
+            var snapshot = new HTuple(hv_Pose);
+            LightInCamPose?.Dispose();
+            LightInCamPose = snapshot;
+            acceptancePlanePath = sourcePath;
+            currentFitBoards = Array.Empty<WeakReference<HObject>>();
+            acceptancePanel.ResetParameters();
+            ReplaceLightPlanePreview(null, false);
         }
         private void ClearCamPose()
         {
@@ -1191,6 +1448,42 @@ namespace BaslerCamera
             textBoxRX.Text = "";
             textBoxRY.Text = "";
             textBoxRZ.Text = "";
+        }
+
+        /// <summary>
+        /// 从 HALCON 位姿文件加载光平面外参，并使主窗口的显示、保存及独立验收共用该位姿。
+        /// </summary>
+        /// <param name="sender">加载外参按钮。</param>
+        /// <param name="e">按钮事件数据。</param>
+        /// <remarks>仅读取选定文件。临时位姿在更新结束后释放，取消或文件无效时保留原外参。</remarks>
+        private void button加载外参_Click(object sender, EventArgs e)
+        {
+            using (var dialog = new OpenFileDialog
+            {
+                Title = "加载光平面外参",
+                Filter = "HALCON 位姿 (*.dat)|*.dat",
+                FileName = "LightInCam.dat"
+            })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                try
+                {
+                    HOperatorSet.ReadPose(dialog.FileName, out HTuple pose);
+                    using (pose)
+                    {
+                        ShowCamPose(pose, dialog.FileName);
+                    }
+                    ShowMessage("已加载光平面外参：" + dialog.FileName);
+                }
+                catch (Exception ex)
+                {
+                    ShowMessage("加载光平面外参失败：" + ex.Message, Color.Red);
+                }
+            }
         }
 
         private void button保存外参_Click(object sender, EventArgs e)
@@ -1219,345 +1512,83 @@ namespace BaslerCamera
         }
 
         #region halcon
-        private double GetCalibrationBoardRegionMargin(HTuple hv_MarkRows, HTuple hv_MarkColumns)
-        {
-            List<double> nearestNeighborDistances = new List<double>();
-            for (int i = 0; i < hv_MarkRows.Length; i++)
-            {
-                double nearestDistance = double.MaxValue;
-                for (int j = 0; j < hv_MarkRows.Length; j++)
-                {
-                    if (i == j)
-                    {
-                        continue;
-                    }
-
-                    double rowDistance = hv_MarkRows[i].D - hv_MarkRows[j].D;
-                    double columnDistance = hv_MarkColumns[i].D - hv_MarkColumns[j].D;
-                    double distance = Math.Sqrt(rowDistance * rowDistance + columnDistance * columnDistance);
-                    if (distance > 1.0 && distance < nearestDistance)
-                    {
-                        nearestDistance = distance;
-                    }
-                }
-
-                if (nearestDistance < double.MaxValue)
-                {
-                    nearestNeighborDistances.Add(nearestDistance);
-                }
-            }
-
-            if (nearestNeighborDistances.Count == 0)
-            {
-                return 5.5;
-            }
-
-            nearestNeighborDistances.Sort();
-            int percentileIndex = (int)Math.Ceiling(nearestNeighborDistances.Count * 0.9) - 1;
-            return Math.Max(5.5, nearestNeighborDistances[percentileIndex] * 0.75);
-        }
-
+        /// <summary>
+        /// 在标定板范围内提取激光中心并反投影到局部 Z=0 平面，按需转换到参考坐标系。
+        /// 保留原标定流程的板区调试图输出。
+        /// </summary>
+        /// <param name="ho_ProfileImage">借用的激光图，须与板图同尺寸、同坐标。</param>
+        /// <param name="ho_CalibImage">借用的同一姿态标定板图。</param>
+        /// <param name="hv_MarkRows">板上标记行坐标，单位为像素，至少三个。</param>
+        /// <param name="hv_MarkColumns">与标记行一一对应的列坐标，单位为像素。</param>
+        /// <param name="hv_MinGray">激光灰度下限，非正值按 1 处理。</param>
+        /// <param name="hv_CameraParameters">图像对应的 HALCON 相机内参。</param>
+        /// <param name="hv_LocalCameraPose">局部平面相对相机的位姿，平移单位为米，可用空元组表示参考位姿。</param>
+        /// <param name="hv_ReferenceCameraPose">参考坐标系相对相机的位姿，平移单位为米。</param>
+        /// <param name="hv_X">输出参考系 X 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <param name="hv_Y">输出参考系 Y 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <param name="hv_Z">输出参考系 Z 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <remarks>调试图写到工作目录，同一目录下的标定调用应串行执行。HALCON 图像处理和保存错误向调用方传播。</remarks>
         public void compute_3d_coordinates_of_light_line_in_board_region(HObject ho_ProfileImage, HObject ho_CalibImage,
             HTuple hv_MarkRows, HTuple hv_MarkColumns, HTuple hv_MinGray,
             HTuple hv_CameraParameters, HTuple hv_LocalCameraPose, HTuple hv_ReferenceCameraPose,
             out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z)
         {
-            hv_X = new HTuple();
-            hv_Y = new HTuple();
-            hv_Z = new HTuple();
-
-            if (hv_MarkRows == null || hv_MarkColumns == null || hv_MarkRows.Length < 3 || hv_MarkRows.Length != hv_MarkColumns.Length)
+            using (HObject masked = LightPlaneImageProcessing.MaskOutsideBoard(
+                ho_ProfileImage, ho_CalibImage, hv_MarkRows, hv_MarkColumns))
+            using (HTuple effectiveMinGray = new HTuple(Math.Max(1, hv_MinGray.I)))
             {
-                throw new ArgumentException("未能从标定图像中获取足够的标定板特征点，无法限定激光提取区域。");
-            }
-
-            HOperatorSet.GetImageSize(ho_ProfileImage, out HTuple profileWidth, out HTuple profileHeight);
-            HOperatorSet.GetImageSize(ho_CalibImage, out HTuple calibWidth, out HTuple calibHeight);
-            if (profileWidth.I != calibWidth.I || profileHeight.I != calibHeight.I)
-            {
-                throw new ArgumentException("激光图像与标定图像尺寸不一致，无法使用标定板区域提取激光。");
-            }
-
-            HObject ho_MarkRegion = null;
-            HObject ho_BoardHull = null;
-            HObject ho_BoardRegionDilated = null;
-            HObject ho_CalibDomain = null;
-            HObject ho_BoardRegion = null;
-            HObject ho_ProfileDomain = null;
-            HObject ho_ValidBoardRegion = null;
-            HObject ho_FullProfileImage = null;
-            HObject ho_FullDomain = null;
-            HObject ho_OutsideBoard = null;
-            HObject ho_ProfileImageInBoard = null;
-            try
-            {
-                // 标定特征点来自当前 hImage；凸包覆盖标定板主体，再按点间距扩张到板边。
-                HOperatorSet.GenRegionPoints(out ho_MarkRegion, hv_MarkRows, hv_MarkColumns);
-                HOperatorSet.ShapeTrans(ho_MarkRegion, out ho_BoardHull, "convex");
-                double boardMargin = GetCalibrationBoardRegionMargin(hv_MarkRows, hv_MarkColumns);
-                HOperatorSet.DilationCircle(ho_BoardHull, out ho_BoardRegionDilated, boardMargin);
-                HOperatorSet.GetDomain(ho_CalibImage, out ho_CalibDomain);
-                HOperatorSet.Intersection(ho_BoardRegionDilated, ho_CalibDomain, out ho_BoardRegion);
-
-                // sheet-of-light 测量使用完整 domain，板外像素置零以避免外接矩形内的背景激光被提取。
-                HOperatorSet.GetDomain(ho_ProfileImage, out ho_ProfileDomain);
-                HOperatorSet.Intersection(ho_BoardRegion, ho_ProfileDomain, out ho_ValidBoardRegion);
-                HOperatorSet.FullDomain(ho_ProfileImage, out ho_FullProfileImage);
-                HOperatorSet.GetDomain(ho_FullProfileImage, out ho_FullDomain);
-                HOperatorSet.Difference(ho_FullDomain, ho_ValidBoardRegion, out ho_OutsideBoard);
-                HOperatorSet.PaintRegion(ho_OutsideBoard, ho_FullProfileImage, out ho_ProfileImageInBoard, 0, "fill");
-
-                HOperatorSet.WriteImage(ho_ProfileImageInBoard, "jpg", 0, "ho_ProfileImageInBoard.jpg");
-
-                HTuple hv_EffectiveMinGray = hv_MinGray.I > 0 ? hv_MinGray : new HTuple(1);
-                compute_3d_coordinates_of_light_line(ho_ProfileImageInBoard, hv_EffectiveMinGray, hv_CameraParameters,
+                HOperatorSet.WriteImage(masked, "jpg", 0, "ho_ProfileImageInBoard.jpg");
+                compute_3d_coordinates_of_light_line(masked, effectiveMinGray, hv_CameraParameters,
                     hv_LocalCameraPose, hv_ReferenceCameraPose, out hv_X, out hv_Y, out hv_Z);
             }
-            finally
-            {
-                ho_MarkRegion?.Dispose();
-                ho_BoardHull?.Dispose();
-                ho_BoardRegionDilated?.Dispose();
-                ho_CalibDomain?.Dispose();
-                ho_BoardRegion?.Dispose();
-                ho_ProfileDomain?.Dispose();
-                ho_ValidBoardRegion?.Dispose();
-                ho_FullProfileImage?.Dispose();
-                ho_FullDomain?.Dispose();
-                ho_OutsideBoard?.Dispose();
-                ho_ProfileImageInBoard?.Dispose();
-            }
         }
+
+        /// <summary>
+        /// 提取近水平激光条的亚像素中心并用相机模型反投影到局部平面。
+        /// 若两位姿不同，经相机坐标系将投影结果从局部系变换到参考系。
+        /// </summary>
+        /// <param name="ho_ProfileImage">借用的激光图。调用方可事先用板区掩膜清零背景。</param>
+        /// <param name="hv_MinGray">激光前景灰度下限。</param>
+        /// <param name="hv_CameraParameters">图像对应的 HALCON 相机内参。</param>
+        /// <param name="hv_LocalCameraPose">局部平面相对相机的位姿，平移单位为米，可用空元组表示参考位姿。</param>
+        /// <param name="hv_ReferenceCameraPose">参考坐标系相对相机的位姿，平移单位为米。</param>
+        /// <param name="hv_X">输出参考系 X 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <param name="hv_Y">输出参考系 Y 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <param name="hv_Z">输出参考系 Z 坐标，单位为米，无光条时为空，由调用方释放。</param>
+        /// <remarks>调用期间借用输入图像与元组，HALCON 提取或投影错误向调用方传播。</remarks>
         public void compute_3d_coordinates_of_light_line(HObject ho_ProfileImage, HTuple hv_MinGray,
-    HTuple hv_CameraParameters, HTuple hv_LocalCameraPose, HTuple hv_ReferenceCameraPose,
-    out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z)
+            HTuple hv_CameraParameters, HTuple hv_LocalCameraPose, HTuple hv_ReferenceCameraPose,
+            out HTuple hv_X, out HTuple hv_Y, out HTuple hv_Z)
         {
-
-
-
-
-            // Stack for temporary objects 
-            HObject[] OTemp = new HObject[20];
-
-            // Local iconic variables 
-
-            HObject ho_Region, ho_RegionDilation, ho_ProfileRegion;
-            HObject ho_Domain, ho_Disparity, ho_DisparityDomain;
-
-            // Local control variables 
-
-            HTuple hv_DoTransform = new HTuple(), hv_HomMat3D_LocalToCam = new HTuple();
-            HTuple hv_HomMat3D_ReferenceToCam = new HTuple(), hv_HomMat3D_CamToReference = new HTuple();
-            HTuple hv_HomMat3D_LocalToReference = new HTuple(), hv_Phi = new HTuple();
-            HTuple hv_Row1 = new HTuple(), hv_Column1 = new HTuple();
-            HTuple hv_Row2 = new HTuple(), hv_Column2 = new HTuple();
-            HTuple hv_SheetOfLightHandle = new HTuple(), hv_Rows = new HTuple();
-            HTuple hv_Columns = new HTuple(), hv_Disparities = new HTuple();
-            HTuple hv_LocalCameraPose_COPY_INP_TMP = new HTuple(hv_LocalCameraPose);
-
-            // Initialize local and output iconic variables 
-            HOperatorSet.GenEmptyObj(out ho_Region);
-            HOperatorSet.GenEmptyObj(out ho_RegionDilation);
-            HOperatorSet.GenEmptyObj(out ho_ProfileRegion);
-            HOperatorSet.GenEmptyObj(out ho_Domain);
-            HOperatorSet.GenEmptyObj(out ho_Disparity);
-            HOperatorSet.GenEmptyObj(out ho_DisparityDomain);
-            hv_X = new HTuple();
-            hv_Y = new HTuple();
-            hv_Z = new HTuple();
-            //This procedure computes the 3D-coordinates of the light
-            //line points
-            //
-            //The extraction of the coordinates of light line points in
-            //the image coordinate system is performed by using the
-            //operator measure_profile_sheet_of_light.
-            //The 3D-coordinates are computed by projecting the extracted
-            //coordinates to the plane z=0 of the local coordinate system.
-            //Then those coordinates are transformed to the reference pose.
-            //Note that if no local coordinate system is explicitly
-            //provided, the reference coordinate system is used instead.
-            //
-            //WARNING: if the profile is not oriented roughly horizontal
-            //         empty tuples are returned for X, Y and Z.
-            //
-            //Initialize the output controls
-            hv_X.Dispose();
-            hv_X = new HTuple();
-            hv_Y.Dispose();
-            hv_Y = new HTuple();
-            hv_Z.Dispose();
-            hv_Z = new HTuple();
-            //
-            //Check LocalCameraPose in order to determine if a transform
-            //has to be applied after the projection from the camera to
-            //the z=0 plane
-            if ((int)(new HTuple(hv_LocalCameraPose_COPY_INP_TMP.TupleEqual(new HTuple()))) != 0)
+            HTuple localPose = hv_LocalCameraPose.Length == 0 ? hv_ReferenceCameraPose : hv_LocalCameraPose;
+            LightPlaneImageProcessing.ExtractProfilePixels(ho_ProfileImage, hv_MinGray, out HTuple rows, out HTuple columns);
+            using (rows)
+            using (columns)
+            using (HTuple samePose = localPose.TupleEqual(hv_ReferenceCameraPose))
             {
-                hv_DoTransform.Dispose();
-                hv_DoTransform = 0;
-                hv_LocalCameraPose_COPY_INP_TMP.Dispose();
-                hv_LocalCameraPose_COPY_INP_TMP = new HTuple(hv_ReferenceCameraPose);
-            }
-            else if ((int)(new HTuple(hv_LocalCameraPose_COPY_INP_TMP.TupleEqual(hv_ReferenceCameraPose))) != 0)
-            {
-                hv_DoTransform.Dispose();
-                hv_DoTransform = 0;
-                //
-            }
-            else
-            {
-                hv_DoTransform.Dispose();
-                hv_DoTransform = 1;
-            }
-            //
-            //Compute the pose for the projection of the
-            //local coordinate system to the plane z=0
-            hv_HomMat3D_LocalToCam.Dispose();
-            HOperatorSet.PoseToHomMat3d(hv_LocalCameraPose_COPY_INP_TMP, out hv_HomMat3D_LocalToCam);
-            //
-            //Compute the homography which transform the 3D-coordinates
-            //of points from the local coordinate system to the reference
-            //coordinate system
-            if ((int)(hv_DoTransform) != 0)
-            {
-                hv_HomMat3D_ReferenceToCam.Dispose();
-                HOperatorSet.PoseToHomMat3d(hv_ReferenceCameraPose, out hv_HomMat3D_ReferenceToCam);
-                hv_HomMat3D_CamToReference.Dispose();
-                HOperatorSet.HomMat3dInvert(hv_HomMat3D_ReferenceToCam, out hv_HomMat3D_CamToReference);
-                hv_HomMat3D_LocalToReference.Dispose();
-                HOperatorSet.HomMat3dCompose(hv_HomMat3D_CamToReference, hv_HomMat3D_LocalToCam,
-                    out hv_HomMat3D_LocalToReference);
-            }
-            //
-            //Determine the profile region and test if the profile is
-            //oriented roughly horizontal
-            ho_Region.Dispose();
-            HOperatorSet.Threshold(ho_ProfileImage, out ho_Region, hv_MinGray, 999999999);
-            hv_Phi.Dispose();
-            HOperatorSet.OrientationRegion(ho_Region, out hv_Phi);
-            if ((int)((new HTuple(((hv_Phi.TupleCos())).TupleGreater((new HTuple((new HTuple(135)).TupleRad()
-                )).TupleCos()))).TupleAnd(new HTuple(((hv_Phi.TupleCos())).TupleLess((new HTuple((new HTuple(45)).TupleRad()
-                )).TupleCos())))) != 0)
-            {
-                //The detected profile is NOT oriented roughly horizontal,
-                //therefore return empty tuples X, Y and Z.
-                ho_Region.Dispose();
-                ho_RegionDilation.Dispose();
-                ho_ProfileRegion.Dispose();
-                ho_Domain.Dispose();
-                ho_Disparity.Dispose();
-                ho_DisparityDomain.Dispose();
-
-                hv_LocalCameraPose_COPY_INP_TMP.Dispose();
-                hv_DoTransform.Dispose();
-                hv_HomMat3D_LocalToCam.Dispose();
-                hv_HomMat3D_ReferenceToCam.Dispose();
-                hv_HomMat3D_CamToReference.Dispose();
-                hv_HomMat3D_LocalToReference.Dispose();
-                hv_Phi.Dispose();
-                hv_Row1.Dispose();
-                hv_Column1.Dispose();
-                hv_Row2.Dispose();
-                hv_Column2.Dispose();
-                hv_SheetOfLightHandle.Dispose();
-                hv_Rows.Dispose();
-                hv_Columns.Dispose();
-                hv_Disparities.Dispose();
-
-                return;
-            }
-            ho_RegionDilation.Dispose();
-            HOperatorSet.DilationCircle(ho_Region, out ho_RegionDilation, 5.5);
-            hv_Row1.Dispose(); hv_Column1.Dispose(); hv_Row2.Dispose(); hv_Column2.Dispose();
-            HOperatorSet.SmallestRectangle1(ho_RegionDilation, out hv_Row1, out hv_Column1,
-                out hv_Row2, out hv_Column2);
-            ho_ProfileRegion.Dispose();
-            HOperatorSet.GenRectangle1(out ho_ProfileRegion, hv_Row1, hv_Column1, hv_Row2,
-                hv_Column2);
-            ho_Domain.Dispose();
-            HOperatorSet.GetDomain(ho_ProfileImage, out ho_Domain);
-            {
-                HObject ExpTmpOutVar_0;
-                HOperatorSet.Intersection(ho_ProfileRegion, ho_Domain, out ExpTmpOutVar_0);
-                ho_ProfileRegion.Dispose();
-                ho_ProfileRegion = ExpTmpOutVar_0;
-            }
-            //
-            //Get the 2D-coordinates of the points on the light line
-            using (HDevDisposeHelper dh = new HDevDisposeHelper())
-            {
-                hv_SheetOfLightHandle.Dispose();
-                HOperatorSet.CreateSheetOfLightModel(ho_ProfileRegion, (new HTuple("min_gray")).TupleConcat(
-                    "num_profiles"), hv_MinGray.TupleConcat(1), out hv_SheetOfLightHandle);
-            }
-            HOperatorSet.MeasureProfileSheetOfLight(ho_ProfileImage, hv_SheetOfLightHandle,
-                new HTuple());
-            ho_Disparity.Dispose();
-            HOperatorSet.GetSheetOfLightResult(out ho_Disparity, hv_SheetOfLightHandle, "disparity");
-            //
-            //Get the 3D-coordinates of the points on the light line
-            //in the coordinate system defined by ReferenceCameraPose
-            ho_DisparityDomain.Dispose();
-            HOperatorSet.GetDomain(ho_Disparity, out ho_DisparityDomain);
-            hv_Rows.Dispose(); hv_Columns.Dispose();
-            HOperatorSet.GetRegionPoints(ho_DisparityDomain, out hv_Rows, out hv_Columns);
-            hv_Disparities.Dispose();
-            HOperatorSet.GetGrayval(ho_Disparity, hv_Rows, hv_Columns, out hv_Disparities);
-            //
-            //Project those points to the z=0 plane of the WCS
-            using (HDevDisposeHelper dh = new HDevDisposeHelper())
-            {
-                hv_X.Dispose(); hv_Y.Dispose();
-                HOperatorSet.ImagePointsToWorldPlane(hv_CameraParameters, hv_LocalCameraPose_COPY_INP_TMP,
-                    hv_Disparities, hv_Columns + hv_Column1, 1.0, out hv_X, out hv_Y);
-            }
-            using (HDevDisposeHelper dh = new HDevDisposeHelper())
-            {
-                hv_Z.Dispose();
-                HOperatorSet.TupleGenConst(new HTuple(hv_Columns.TupleLength()), 0.0, out hv_Z);
-            }
-            //
-            //If necessary, transform the 3D-coordinates from the
-            //local coordinate system to the reference coordinate
-            //system
-            if ((int)(hv_DoTransform) != 0)
-            {
+                if (rows.Length == 0 || samePose.I != 0)
                 {
-                    HTuple ExpTmpOutVar_0; HTuple ExpTmpOutVar_1; HTuple ExpTmpOutVar_2;
-                    HOperatorSet.AffineTransPoint3d(hv_HomMat3D_LocalToReference, hv_X, hv_Y, hv_Z,
-                        out ExpTmpOutVar_0, out ExpTmpOutVar_1, out ExpTmpOutVar_2);
-                    hv_X.Dispose();
-                    hv_X = ExpTmpOutVar_0;
-                    hv_Y.Dispose();
-                    hv_Y = ExpTmpOutVar_1;
-                    hv_Z.Dispose();
-                    hv_Z = ExpTmpOutVar_2;
+                    LightPlaneImageProcessing.ProjectToPlane(hv_CameraParameters, localPose, rows, columns,
+                        out hv_X, out hv_Y, out hv_Z);
+                    return;
+                }
+
+                using (HDevDisposeHelper resources = new HDevDisposeHelper())
+                {
+                    HOperatorSet.PoseToHomMat3d(localPose, out HTuple localToCamera);
+                    HOperatorSet.PoseToHomMat3d(hv_ReferenceCameraPose, out HTuple referenceToCamera);
+                    HOperatorSet.HomMat3dInvert(referenceToCamera, out HTuple cameraToReference);
+                    HOperatorSet.HomMat3dCompose(cameraToReference, localToCamera, out HTuple localToReference);
+                    LightPlaneImageProcessing.ProjectToPlane(hv_CameraParameters, localPose, rows, columns,
+                        out HTuple x, out HTuple y, out HTuple z);
+                    using (x)
+                    using (y)
+                    using (z)
+                    {
+                        HOperatorSet.AffineTransPoint3d(localToReference, x, y, z, out hv_X, out hv_Y, out hv_Z);
+                    }
                 }
             }
-            ho_Region.Dispose();
-            ho_RegionDilation.Dispose();
-            ho_ProfileRegion.Dispose();
-            ho_Domain.Dispose();
-            ho_Disparity.Dispose();
-            ho_DisparityDomain.Dispose();
-
-            hv_LocalCameraPose_COPY_INP_TMP.Dispose();
-            hv_DoTransform.Dispose();
-            hv_HomMat3D_LocalToCam.Dispose();
-            hv_HomMat3D_ReferenceToCam.Dispose();
-            hv_HomMat3D_CamToReference.Dispose();
-            hv_HomMat3D_LocalToReference.Dispose();
-            hv_Phi.Dispose();
-            hv_Row1.Dispose();
-            hv_Column1.Dispose();
-            hv_Row2.Dispose();
-            hv_Column2.Dispose();
-            hv_SheetOfLightHandle.Dispose();
-            hv_Rows.Dispose();
-            hv_Columns.Dispose();
-            hv_Disparities.Dispose();
-
-            return;
         }
 
         public void fit_3d_plane_xyz(HTuple hv_X, HTuple hv_Y, HTuple hv_Z, out HTuple hv_Ox,

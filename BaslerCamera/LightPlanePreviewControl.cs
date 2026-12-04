@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -13,37 +15,36 @@ using WpfDock = System.Windows.Controls.Dock;
 namespace BaslerCamera
 {
     /// <summary>
-    /// 在 WinForms 子窗体内承载 Helix 三维视口，用于查看单次光平面标定的结果。
-    /// 以相机光心为坐标原点，使用毫米显示拟合平面、采样点和沿相机 +Z 方向的示意线框。
+    /// 用 WinForms ElementHost 承载标定和验收共用的 Helix 场景。相机光心为原点，空间坐标以毫米表示。
+    /// 场景建立后允许改变观察视角。控件由主窗口的三维页接管，并在 UI 线程释放。
     /// </summary>
-    /// <remarks>
-    /// 构建后场景几何保持固定，用户操作仅改变观察视角。窗体和视口须在主界面 STA 线程上访问，
-    /// 关闭窗体时由 WinForms 释放承载视口的 ElementHost。
-    /// </remarks>
-    internal sealed class LightPlanePreviewForm : Forms.Form
+    internal sealed class LightPlanePreviewControl : Forms.UserControl
     {
-        /// <summary>用于承载场景、处理鼠标交互和执行视图适应操作的三维视口。</summary>
+        /// <summary>绘制光平面和点组、执行取景和鼠标操作的 Helix 视口。</summary>
         private readonly HelixViewport3D viewport;
 
         /// <summary>
-        /// 根据输出位姿和参与拟合的点构建可交互预览，并设置图例与初始观察方向。
-        /// 初始化完成后由调用方负责显示窗体，关闭非模态窗体时释放所托管的控件。
+        /// 根据光平面和非空点组创建场景。验收按姿态着色绘制板面参考点，并显示光面重建点。
         /// </summary>
-        /// <param name="points">相机坐标系下的原始拟合点，单位为毫米。集合须非空且已冻结，可由视口直接引用。</param>
-        /// <param name="planeOrigin">光平面的局部原点在相机坐标系中的位置，单位为毫米。</param>
-        /// <param name="planeAxisX">平面局部 X 轴在相机坐标系中的单位方向向量。</param>
-        /// <param name="planeAxisY">平面局部 Y 轴在相机坐标系中的单位方向向量，与 <paramref name="planeAxisX"/> 正交。</param>
-        internal LightPlanePreviewForm(Point3DCollection points, Point3D planeOrigin, Vector3D planeAxisX, Vector3D planeAxisY)
+        /// <param name="pointGroups">按姿态分组的参考点，或单组标定拟合点。集合和各组均须非空，各点坐标以毫米表示。</param>
+        /// <param name="planeOrigin">光平面原点在相机坐标系中的位置，单位为毫米。</param>
+        /// <param name="planeAxisX">光平面局部 X 轴在相机坐标系中的单位向量。</param>
+        /// <param name="planeAxisY">光平面局部 Y 轴在相机坐标系中的单位向量，须与 X 轴正交。</param>
+        /// <param name="reconstructed">验收用的光面交点集合，单位为毫米。标定预览时传空值。</param>
+        /// <remarks>在 UI 线程创建，点集合加入视口后应保持不变。父控件负责管理此控件生命周期。</remarks>
+        internal LightPlanePreviewControl(IReadOnlyList<Point3DCollection> pointGroups, Point3D planeOrigin,
+            Vector3D planeAxisX, Vector3D planeAxisY, Point3DCollection reconstructed = null)
         {
-            Text = "光平面标定 · 三维预览";
-            ClientSize = new System.Drawing.Size(980, 680);
-            MinimumSize = new System.Drawing.Size(680, 420);
-            StartPosition = Forms.FormStartPosition.CenterParent;
-            ShowInTaskbar = false;
-
+            Dock = Forms.DockStyle.Fill;
             Color cameraColor = Color.FromRgb(102, 70, 177);
             Color planeColor = Color.FromRgb(21, 123, 154);
             Color pointColor = Color.FromRgb(184, 84, 16);
+            Color reconstructionColor = Color.FromRgb(25, 44, 58);
+            Color[] groupColors =
+            {
+                pointColor, Colors.Crimson, Colors.ForestGreen, Colors.RoyalBlue,
+                Colors.MediumVioletRed, Colors.Teal, Colors.DarkGoldenrod, Colors.Indigo
+            };
             var cameraUp = new Vector3D(0, -1, 0);
             viewport = new HelixViewport3D
             {
@@ -57,19 +58,44 @@ namespace BaslerCamera
             };
             viewport.Children.Add(new ModelVisual3D { Content = new AmbientLight(Colors.White) });
 
+            IEnumerable<Point3D> points = pointGroups.SelectMany(group => group);
+            if (reconstructed != null)
+            {
+                points = points.Concat(reconstructed);
+            }
             ModelVisual3D plane = CreatePlane(points, planeOrigin, planeAxisX, planeAxisY, planeColor, out double sceneSize);
             AddCamera(cameraColor, sceneSize);
-            viewport.Children.Add(new PointsVisual3D { Points = points, Color = pointColor, Size = 3 });
             viewport.Children.Add(plane);
+            if (reconstructed != null)
+            {
+                viewport.Children.Add(new PointsVisual3D { Points = reconstructed, Color = reconstructionColor, Size = 2 });
+            }
+            for (int i = 0; i < pointGroups.Count; i++)
+            {
+                viewport.Children.Add(new PointsVisual3D
+                {
+                    Points = pointGroups[i],
+                    Color = groupColors[i % groupColors.Length],
+                    Size = 3
+                });
+            }
 
             var fitButton = new Button { Content = "适应窗口", Padding = new Thickness(12, 4, 12, 4) };
             fitButton.Click += FitView_Click;
             DockPanel.SetDock(fitButton, WpfDock.Right);
 
-            var legend = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 14 };
+            var legend = new TextBlock { VerticalAlignment = VerticalAlignment.Center, FontSize = 13, TextWrapping = TextWrapping.Wrap };
             legend.Inlines.Add(new Run("● 相机光心及朝向（示意）  ") { Foreground = new SolidColorBrush(cameraColor) });
             legend.Inlines.Add(new Run("■ 光平面  ") { Foreground = new SolidColorBrush(planeColor) });
-            legend.Inlines.Add(new Run($"● 拟合点 {points.Count:N0} 个") { Foreground = new SolidColorBrush(pointColor) });
+            if (reconstructed == null)
+            {
+                legend.Inlines.Add(new Run($"● 拟合点 {pointGroups[0].Count:N0} 个") { Foreground = new SolidColorBrush(pointColor) });
+            }
+            else
+            {
+                legend.Inlines.Add(new Run($"● 板面参考点（按 {pointGroups.Count} 个姿态着色）  "));
+                legend.Inlines.Add(new Run("● 光面重建点") { Foreground = new SolidColorBrush(reconstructionColor) });
+            }
 
             var toolbar = new DockPanel { Margin = new Thickness(14, 8, 14, 8) };
             toolbar.Children.Add(fitButton);
@@ -92,16 +118,16 @@ namespace BaslerCamera
         }
 
         /// <summary>
-        /// 将拟合点投影到光平面的局部坐标系，以投影范围和少量留边构造双面可见的半透明平面。
+        /// 将采样点投影到光平面的局部坐标系，以投影范围和少量留边构造双面可见的半透明平面。
         /// </summary>
-        /// <param name="points">相机坐标系中的拟合点，单位为毫米。集合须非空，且各点坐标均为有限值。</param>
+        /// <param name="points">相机坐标系中的场景点，单位为毫米。序列须非空，且各点坐标均为有限值。</param>
         /// <param name="origin">相机坐标系中的平面原点，单位为毫米。</param>
         /// <param name="axisX">相机坐标系中的平面局部 X 轴，须为单位向量。</param>
         /// <param name="axisY">相机坐标系中的平面局部 Y 轴，须为与 <paramref name="axisX"/> 正交的单位向量。</param>
         /// <param name="color">平面的轮廓颜色，面填充使用同色半透明画刷。</param>
         /// <param name="sceneSize">输出用于确定相机标记大小的参考尺度，单位为毫米。</param>
         /// <returns>包含平面网格与边框的可视对象，由调用方加入三维视口。</returns>
-        private static ModelVisual3D CreatePlane(Point3DCollection points, Point3D origin, Vector3D axisX, Vector3D axisY,
+        private static ModelVisual3D CreatePlane(IEnumerable<Point3D> points, Point3D origin, Vector3D axisX, Vector3D axisY,
             Color color, out double sceneSize)
         {
             Rect bounds = Rect.Empty;
